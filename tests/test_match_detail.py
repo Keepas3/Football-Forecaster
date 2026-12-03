@@ -485,3 +485,25 @@ def test_an_own_goal_shows_in_the_players_match_column_and_is_read_from_espns_st
     assert one.stats == {"ownGoals": 1} and one.event_minutes == {"own_goal": ["58'"]}
     assert view.player_events_text(one) == "1 own goal"
     assert view.player_events_text(two) == "2 own goals"
+
+
+def test_a_finished_match_is_not_shown_from_a_copy_saved_while_it_was_on(monkeypatch):
+    # Opened at 32' (saved as "in"), opened again after full time: the page now asks with the
+    # finished-match lifetime (a day), which must not keep serving the 32' copy.
+    asked = []
+
+    def fake_get(path, params=None, cache_ttl_seconds=0, **kwargs):
+        asked.append(cache_ttl_seconds)
+        return _summary(state="in") if cache_ttl_seconds > 30 else _summary()  # only a fresh request sees FT
+
+    monkeypatch.setattr(espn_client, "get", fake_get)
+    detail = espn_client.fetch_match_detail("esp.1", "99", "post")
+    assert asked == [24 * 3600, 30]  # the saved "in" copy is only trusted for the "in" lifetime
+    assert detail.state == "post" and detail.status_label == "FT"
+
+
+def test_a_saved_finished_match_is_used_without_asking_again(monkeypatch):
+    asked = []
+    monkeypatch.setattr(espn_client, "get", lambda *a, cache_ttl_seconds=0, **k: asked.append(cache_ttl_seconds) or _summary())
+    assert espn_client.fetch_match_detail("esp.1", "99", "post").state == "post"
+    assert asked == [24 * 3600]

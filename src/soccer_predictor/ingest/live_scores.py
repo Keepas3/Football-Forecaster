@@ -39,8 +39,9 @@ LIVE_SCORE_CACHE_TTL_SECONDS = 30
 FINISHED_CACHE_TTL_SECONDS = 120
 # No feed says when a match actually ended, so it is estimated as a generous
 # fixed time after kickoff (90 min + halftime + stoppage; the same estimate
-# the Leagues page's clock-based LIVE marker uses). A finished match then
-# stays on the banner for FINISHED_LINGER, and drops off after that.
+# the Leagues page's clock-based LIVE marker uses). A finished match is shown
+# from the moment a feed reports it finished until FINISHED_LINGER after that
+# estimated end, and drops off after that.
 ESTIMATED_MATCH_LENGTH = dt.timedelta(hours=2, minutes=15)
 FINISHED_LINGER = dt.timedelta(hours=3, minutes=30)
 
@@ -140,7 +141,9 @@ def _football_data_live_payload() -> dict | None:
         return None
 
 
-def _football_data_finished_payload(now: dt.datetime) -> dict | None:
+def _football_data_finished_payload(
+    now: dt.datetime, cache_ttl_seconds: int = FINISHED_CACHE_TTL_SECONDS
+) -> dict | None:
     today = now.date()
     try:
         return api_client.get(
@@ -150,10 +153,22 @@ def _football_data_finished_payload(now: dt.datetime) -> dict | None:
                 "dateFrom": (today - dt.timedelta(days=1)).isoformat(),
                 "dateTo": (today + dt.timedelta(days=1)).isoformat(),
             },
-            cache_ttl_seconds=FINISHED_CACHE_TTL_SECONDS,
+            cache_ttl_seconds=cache_ttl_seconds,
         )
     except (api_client.MissingApiKey, requests.RequestException):
         return None
+
+
+# The football-data.org matches the banner showed as live last time (league, home, away). The
+# finished feed is cached for FINISHED_CACHE_TTL_SECONDS, longer than the live one, so at the final
+# whistle a match can leave the live feed before the cached finished feed has it: one of these
+# that is in neither feed makes the banner ask the finished feed afresh, once. The app runs in one
+# process, so this is shared by every viewer.
+_previously_live: set[tuple[str, str, str]] = set()
+
+
+def _key(match: LiveMatch) -> tuple[str, str, str]:
+    return (match.league_code, match.home_name, match.away_name)
 
 
 def fetch_live_matches_football_data_org(session: Session, payload=_UNFETCHED) -> list[LiveMatch]:
@@ -208,9 +223,13 @@ def fetch_live_matches_football_data_org(session: Session, payload=_UNFETCHED) -
 
 
 def _recently_finished(kickoff_utc: dt.datetime, now: dt.datetime) -> bool:
-    """Ended (by the length estimate) no more than FINISHED_LINGER ago."""
-    ended = kickoff_utc + ESTIMATED_MATCH_LENGTH
-    return ended <= now < ended + FINISHED_LINGER
+    """Kicked off, and ended (by the length estimate) no more than FINISHED_LINGER ago.
+
+    Only ever asked about a match a feed already reports as finished, so there is no "has it
+    ended yet" test: the estimate is deliberately generous (2h15), and a game that really ends
+    1h50 after kickoff would otherwise drop off the banner -- gone from the live feed, not yet
+    "recently finished" -- for the 20-odd minutes in between."""
+    return kickoff_utc <= now < kickoff_utc + ESTIMATED_MATCH_LENGTH + FINISHED_LINGER
 
 
 def fetch_recent_finished_football_data_org(
@@ -327,10 +346,20 @@ def fetch_all_live_matches(session: Session, leagues: dict[str, League]) -> list
         live_payload = pool.submit(_football_data_live_payload)
         finished_payload = pool.submit(_football_data_finished_payload, now)
         espn_futures = [pool.submit(fetch_live_matches_espn, league) for league in espn_leagues]
-        results = fetch_live_matches_football_data_org(session, live_payload.result())
-        results.extend(fetch_recent_finished_football_data_org(session, now, finished_payload.result()))
-        for future in espn_futures:
-            results.extend(future.result())
+        live_data = live_payload.result()
+        fd_live = fetch_live_matches_football_data_org(session, live_data)
+        fd_finished = fetch_recent_finished_football_data_org(session, now, finished_payload.result())
+        espn_results = [m for future in espn_futures for m in future.result()]
+
+    global _previously_live
+    if live_data is not None:  # a failed live call says nothing about what has ended
+        live_keys = {_key(m) for m in fd_live}
+        if _previously_live - live_keys - {_key(m) for m in fd_finished}:  # just ended, not in the cached finished feed yet
+            fresh = _football_data_finished_payload(now, cache_ttl_seconds=0)
+            if fresh is not None:
+                fd_finished = fetch_recent_finished_football_data_org(session, now, fresh)
+        _previously_live = live_keys
+    results = fd_live + fd_finished + espn_results
 
     finished_keys = {(m.league_code, m.home_name, m.away_name) for m in results if m.finished}
     results = [m for m in results if m.finished or (m.league_code, m.home_name, m.away_name) not in finished_keys]

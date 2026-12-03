@@ -59,9 +59,12 @@ def _espn(monkeypatch, matches_by_day):
 # --- the linger window -------------------------------------------------------------
 
 
-def test_a_match_is_kept_from_its_estimated_end_until_the_linger_runs_out():
+def test_a_finished_match_is_kept_from_the_final_whistle_until_the_linger_runs_out():
     recently = live_scores._recently_finished
-    assert not recently(KICKOFF, KICKOFF + dt.timedelta(minutes=30))  # still being played
+    assert not recently(KICKOFF, KICKOFF - dt.timedelta(minutes=1))  # not even started
+    # A game that really ends 1h50 after kickoff, before the generous estimate: shown straight away,
+    # not missing from the banner until the estimate catches up.
+    assert recently(KICKOFF, KICKOFF + dt.timedelta(hours=1, minutes=52))
     assert recently(KICKOFF, END)
     assert recently(KICKOFF, END + live_scores.FINISHED_LINGER - dt.timedelta(minutes=1))
     assert not recently(KICKOFF, END + live_scores.FINISHED_LINGER)
@@ -308,3 +311,74 @@ def test_rate_limiters_record_every_concurrent_caller():
         for thread in threads:
             thread.join()
         assert len(limiter._timestamps) == 20
+
+
+# --- no gap between the live score and the final score ---------------------------------------
+
+JUST_ENDED = KICKOFF + dt.timedelta(hours=1, minutes=52)  # a real final whistle, before the 2h15 estimate
+
+
+def test_an_espn_match_shows_as_ft_the_moment_the_feed_says_it_ended(monkeypatch):
+    _espn(monkeypatch, {KICKOFF.date(): [_espn_match()]})
+    [m] = live_scores.fetch_live_matches_espn(NL, now=JUST_ENDED)
+    assert (m.clock_label, m.finished) == ("FT", True)
+
+
+def test_a_football_data_match_shows_as_ft_the_moment_the_feed_says_it_ended(session, monkeypatch):
+    _fd(monkeypatch, [_fd_match()])
+    [m] = live_scores.fetch_recent_finished_football_data_org(session, now=JUST_ENDED)
+    assert (m.clock_label, m.finished) == ("FT", True)
+
+
+@pytest.fixture(autouse=True)
+def _forget_what_was_live():
+    live_scores._previously_live = set()
+    yield
+    live_scores._previously_live = set()
+
+
+def _feeds(monkeypatch, live, finished_cached, finished_fresh):
+    """Stub the three football-data.org answers: live, finished from the cache, finished asked afresh."""
+    asked_fresh = []
+    monkeypatch.setattr(live_scores, "_football_data_live_payload", lambda: {"live": live})
+
+    def finished_payload(now, cache_ttl_seconds=live_scores.FINISHED_CACHE_TTL_SECONDS):
+        if cache_ttl_seconds == 0:
+            asked_fresh.append(True)
+            return {"finished": finished_fresh}
+        return {"finished": finished_cached}
+
+    monkeypatch.setattr(live_scores, "_football_data_finished_payload", finished_payload)
+    monkeypatch.setattr(live_scores, "fetch_live_matches_football_data_org", lambda s, payload: payload["live"] if payload else [])
+    monkeypatch.setattr(live_scores, "fetch_recent_finished_football_data_org", lambda s, now, payload: payload["finished"])
+    return asked_fresh
+
+
+def test_a_match_that_leaves_the_live_feed_is_looked_up_afresh_in_the_finished_feed(session, monkeypatch):
+    _feeds(monkeypatch, live=[_lm("A", "B", False)], finished_cached=[], finished_fresh=[])
+    live_scores.fetch_all_live_matches(session, {})  # A v B is on
+
+    # Full time: gone from the live feed, but the finished feed is still the cached copy from before.
+    asked_fresh = _feeds(monkeypatch, live=[], finished_cached=[], finished_fresh=[_lm("A", "B", True)])
+    results = live_scores.fetch_all_live_matches(session, {})
+
+    assert asked_fresh == [True]
+    assert [(m.home_name, m.finished) for m in results] == [("A", True)]  # no gap on the banner
+
+
+def test_the_finished_feed_is_not_asked_afresh_when_nothing_has_just_ended(session, monkeypatch):
+    _feeds(monkeypatch, live=[_lm("A", "B", False)], finished_cached=[], finished_fresh=[])
+    live_scores.fetch_all_live_matches(session, {})
+    asked_fresh = _feeds(monkeypatch, live=[_lm("A", "B", False)], finished_cached=[], finished_fresh=[])
+    live_scores.fetch_all_live_matches(session, {})
+    assert asked_fresh == []
+
+
+def test_a_failed_live_call_does_not_count_as_every_match_ending(session, monkeypatch):
+    _feeds(monkeypatch, live=[_lm("A", "B", False)], finished_cached=[], finished_fresh=[])
+    live_scores.fetch_all_live_matches(session, {})
+    asked_fresh = _feeds(monkeypatch, live=[], finished_cached=[], finished_fresh=[])
+    monkeypatch.setattr(live_scores, "_football_data_live_payload", lambda: None)
+    live_scores.fetch_all_live_matches(session, {})
+    assert asked_fresh == []
+    assert live_scores._previously_live == {("NL", "A", "B")}  # still remembered for the next good answer

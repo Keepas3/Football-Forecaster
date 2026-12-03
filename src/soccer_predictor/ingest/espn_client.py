@@ -761,7 +761,15 @@ def fetch_match_detail(
         return None
     if not isinstance(data, dict):
         return None
-    return parse_match_detail(event_id, data)
+    detail = parse_match_detail(event_id, data)
+    # The cache lifetime above came from what the caller believed the match's state to be. A
+    # finished match is kept for a day -- but if the copy on disk was saved while the match was
+    # still on (someone opened it at 32'), that day-long lifetime would keep showing 32' and 0-0
+    # long after full time. So a saved copy is only trusted for as long as its own state allows.
+    own_ttl = MATCH_DETAIL_CACHE_TTL_SECONDS.get(detail.state, 300) if detail is not None else 0
+    if detail is not None and detail.state != "post" and own_ttl < cache_ttl_seconds:
+        return fetch_match_detail(league_slug, event_id, detail.state, cache_ttl_seconds=own_ttl)
+    return detail
 
 
 def find_event_id(
