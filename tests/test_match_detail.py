@@ -507,3 +507,44 @@ def test_a_saved_finished_match_is_used_without_asking_again(monkeypatch):
     monkeypatch.setattr(espn_client, "get", lambda *a, cache_ttl_seconds=0, **k: asked.append(cache_ttl_seconds) or _summary())
     assert espn_client.fetch_match_detail("esp.1", "99", "post").state == "post"
     assert asked == [24 * 3600]
+
+
+# --- a live match keeps itself up to date ---------------------------------------------------------
+
+
+def _match_page(monkeypatch, state):
+    from streamlit.testing.v1 import AppTest
+
+    asked = []
+
+    def fake_fetch(slug, event_id, state_hint="post", cache_ttl_seconds=None):
+        asked.append(event_id)
+        return espn_client.parse_match_detail(event_id, _summary(state=state))
+
+    monkeypatch.setattr(view, "team_by_id", lambda session, team_id: None)
+    monkeypatch.setattr(
+        view, "resolve_match",
+        lambda session, league: view.ResolvedMatch(home_name="Azerbaijan", away_name="Lithuania", event_id="99", state=state),
+    )
+    monkeypatch.setattr(view.espn_client, "fetch_match_detail", fake_fetch)
+    monkeypatch.setattr(view, "predicted_scoreline", lambda *a, **k: None)
+    monkeypatch.setattr(view, "match_teams", lambda *a, **k: (None, None))
+
+    def app():
+        from soccer_predictor.dashboard.views import match_detail
+
+        match_detail.render()
+
+    at = AppTest.from_function(app, default_timeout=60)
+    at.query_params["league"] = "NL"
+    return at.run(), asked
+
+
+def test_a_live_match_page_refreshes_itself_and_a_finished_one_does_not(monkeypatch):
+    at, _ = _match_page(monkeypatch, "in")
+    assert not at.exception
+    assert any(f"Updates every {view.LIVE_REFRESH_SECONDS} seconds" in c.value for c in at.caption)
+
+    at, _ = _match_page(monkeypatch, "post")
+    assert not at.exception
+    assert not any("Updates every" in c.value for c in at.caption)

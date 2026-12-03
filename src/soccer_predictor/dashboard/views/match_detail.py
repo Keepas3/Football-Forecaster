@@ -500,6 +500,15 @@ def _render_header(
             st.caption(plain(place))
 
 
+LIVE_REFRESH_SECONDS = 30  # ESPN's live match data is cached for as long (espn_client)
+
+
+def _fetch_detail(league, resolved: "ResolvedMatch"):
+    if not resolved.event_id:
+        return None
+    return espn_client.fetch_match_detail(league.espn_league_slug, resolved.event_id, resolved.state)
+
+
 def render() -> None:
     from soccer_predictor.dashboard import navigation
 
@@ -532,51 +541,58 @@ def render() -> None:
         st.info("That match couldn't be found. Live-banner links only work while the match is on the banner.")
         st.stop()
 
-    detail = (
-        espn_client.fetch_match_detail(league.espn_league_slug, resolved.event_id, resolved.state)
-        if resolved.event_id
-        else None
-    )
-    with session_scope() as session:
-        predicted = predicted_scoreline(session, league, resolved, detail)
-        home_team, away_team = match_teams(session, league, resolved, detail)
-        team_params = (team_page_params(home_team), team_page_params(away_team))
-    _render_header(detail, resolved, predicted, team_params)
+    first = _fetch_detail(league, resolved)
+    live = resolved.state == "in" or (first is not None and first.state == "in")
 
-    home_name = resolved.home_name or (detail.home.name if detail else None)
-    away_name = resolved.away_name or (detail.away.name if detail else None)
-    if home_name and away_name:
-        st.link_button("More on Google ↗", match_search_url(home_name, away_name, league.name))
+    # While the match is on, the score, clock and tabs rerun on their own (a Streamlit fragment:
+    # only this part, not the whole page), like the live banner does; otherwise once is enough.
+    @st.fragment(run_every=LIVE_REFRESH_SECONDS if live else None)
+    def _match_body() -> None:
+        detail = _fetch_detail(league, resolved)
+        with session_scope() as session:
+            predicted = predicted_scoreline(session, league, resolved, detail)
+            home_team, away_team = match_teams(session, league, resolved, detail)
+            team_params = (team_page_params(home_team), team_page_params(away_team))
+        _render_header(detail, resolved, predicted, team_params)
 
-    if detail is None:
-        st.info("Match details aren't available from ESPN for this game right now. Try again shortly.")
-        return
+        home_name = resolved.home_name or (detail.home.name if detail else None)
+        away_name = resolved.away_name or (detail.away.name if detail else None)
+        if home_name and away_name:
+            st.link_button("More on Google ↗", match_search_url(home_name, away_name, league.name))
 
-    lineups_tab, stats_tab, timeline_tab = st.tabs(["Lineups", "Team stats", "Timeline"])
-    with lineups_tab:
-        if detail.has_lineups:
-            left, right = st.columns(2)
-            with left:
-                _render_lineup(detail.home, team_params[0])
-            with right:
-                _render_lineup(detail.away, team_params[1])
-        else:
-            st.caption("Lineups usually appear about an hour before kickoff.")
-    with stats_tab:
-        stats = team_stats_frame(detail)
-        if stats.empty:
-            st.caption("Team stats appear once the match is under way.")
-        else:
-            render_table(team_stats_styled(detail))
-            st.caption("Green: stronger on that stat, red: weaker, grey: level. Fewer fouls, cards and offsides count as stronger.")
-    with timeline_tab:
-        timeline = timeline_frame(detail)
-        if timeline.empty:
-            st.caption("No goals, cards or substitutions yet.")
-        else:
-            figure = goal_timeline_figure(detail)
-            if figure is not None:
-                st.plotly_chart(figure, use_container_width=True)
-                st.caption("Goals over time (hover a marker for the details). Squares are cards; substitutions are in the table below.")
-            render_table(timeline, one_line=("Min",))
-    st.caption("Match data via ESPN.")
+        if detail is None:
+            st.info("Match details aren't available from ESPN for this game right now. Try again shortly.")
+            return
+
+        lineups_tab, stats_tab, timeline_tab = st.tabs(["Lineups", "Team stats", "Timeline"])
+        with lineups_tab:
+            if detail.has_lineups:
+                left, right = st.columns(2)
+                with left:
+                    _render_lineup(detail.home, team_params[0])
+                with right:
+                    _render_lineup(detail.away, team_params[1])
+            else:
+                st.caption("Lineups usually appear about an hour before kickoff.")
+        with stats_tab:
+            stats = team_stats_frame(detail)
+            if stats.empty:
+                st.caption("Team stats appear once the match is under way.")
+            else:
+                render_table(team_stats_styled(detail))
+                st.caption("Green: stronger on that stat, red: weaker, grey: level. Fewer fouls, cards and offsides count as stronger.")
+        with timeline_tab:
+            timeline = timeline_frame(detail)
+            if timeline.empty:
+                st.caption("No goals, cards or substitutions yet.")
+            else:
+                figure = goal_timeline_figure(detail)
+                if figure is not None:
+                    st.plotly_chart(figure, use_container_width=True)
+                    st.caption("Goals over time (hover a marker for the details). Squares are cards; substitutions are in the table below.")
+                render_table(timeline, one_line=("Min",))
+        st.caption("Match data via ESPN.")
+        if live and detail is not None and detail.state == "in":
+            st.caption(f"Updates every {LIVE_REFRESH_SECONDS} seconds while the match is on.")
+
+    _match_body()
