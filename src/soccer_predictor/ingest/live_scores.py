@@ -25,12 +25,13 @@ import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+import pandas as pd
 import requests
 from sqlalchemy.orm import Session
 
 from soccer_predictor.config import League, load_leagues
 from soccer_predictor.ingest import api_client, espn_client
-from soccer_predictor.storage.repository import find_team_by_alias
+from soccer_predictor.storage.repository import find_team_by_alias, fixtures_for_league, teams_for_league
 
 LIVE_SCORE_CACHE_TTL_SECONDS = 30
 # Finished results change far less than running scores; this keeps the
@@ -331,6 +332,75 @@ def fetch_live_matches_espn(league: League, now: dt.datetime | None = None) -> l
     return results
 
 
+def fetch_espn_backfill(
+    session: Session,
+    leagues: dict[str, League],
+    now: dt.datetime,
+    known: set[tuple[str, str, str]],
+) -> list[LiveMatch]:
+    """Matches the football-data.org feeds have not caught up with, read from ESPN instead.
+
+    football-data.org can still list a match as not started (or not yet finished) well after
+    the whistle, so a game that is on shows on the Upcoming Matches table (which goes by the
+    clock) but not here. For each stored fixture of a football-data.org league that has an ESPN
+    scoreboard, and whose kickoff is within the window a match can be live or recently finished,
+    and which is not already in `known` ((league, home, away) of what the other feeds gave),
+    ESPN's scoreboard is asked. Names are our own, so that when football-data.org catches up the
+    match is the same one and is not shown twice. Empty on any failure.
+    """
+    results: list[LiveMatch] = []
+    for league in leagues.values():
+        if league.data_source == "espn" or not league.espn_league_slug:
+            continue
+        try:
+            fixtures = fixtures_for_league(session, league.code, now.date() - dt.timedelta(days=1), now.date())
+            names = teams_for_league(session, league.code)
+        except Exception:  # noqa: BLE001 -- the banner never fails because of a lookup
+            continue
+        for row in fixtures.itertuples(index=False):
+            if pd.isna(row.kickoff_utc):
+                continue
+            kickoff = row.kickoff_utc.to_pydatetime().replace(tzinfo=None)
+            if not _recently_finished(kickoff, now):  # not started, or too long ago
+                continue
+            home, away = names.get(row.home_team_id), names.get(row.away_team_id)
+            if home is None or away is None or (league.code, home, away) in known:
+                continue
+            for match in espn_client.fetch_day_matches(
+                league.espn_league_slug, row.date, cache_ttl_seconds=LIVE_SCORE_CACHE_TTL_SECONDS
+            ):
+                if (
+                    min(espn_client._name_score(home, match.home_name), espn_client._name_score(away, match.away_name))
+                    < espn_client.TEAM_NAME_FUZZY_THRESHOLD
+                    or match.home_score is None
+                    or match.away_score is None
+                ):
+                    continue
+                live = match.state == "in"
+                if not (live or (match.state == "post" and match.completed)):
+                    continue
+                _, home_crest = _resolve_display_name(session, home, league.code)
+                _, away_crest = _resolve_display_name(session, away, league.code)
+                results.append(
+                    LiveMatch(
+                        league_code=league.code,
+                        home_name=home,
+                        away_name=away,
+                        home_crest=home_crest,
+                        away_crest=away_crest,
+                        home_score=match.home_score,
+                        away_score=match.away_score,
+                        clock_label=(match.clock_label or _clock_label("", None, None, kickoff, now)) if live else "FT",
+                        finished=not live,
+                        kickoff_utc=kickoff,
+                        event_id=match.event_id,
+                        match_date=match.date,
+                    )
+                )
+                break
+    return results
+
+
 def fetch_all_live_matches(session: Session, leagues: dict[str, League]) -> list[LiveMatch]:
     """Everything the "LIVE NOW" banner shows, from both sources: matches in
     progress first, then recently finished ones (most recent first). A match
@@ -360,6 +430,7 @@ def fetch_all_live_matches(session: Session, leagues: dict[str, League]) -> list
                 fd_finished = fetch_recent_finished_football_data_org(session, now, fresh)
         _previously_live = live_keys
     results = fd_live + fd_finished + espn_results
+    results.extend(fetch_espn_backfill(session, leagues, now, {_key(m) for m in results}))
 
     finished_keys = {(m.league_code, m.home_name, m.away_name) for m in results if m.finished}
     results = [m for m in results if m.finished or (m.league_code, m.home_name, m.away_name) not in finished_keys]

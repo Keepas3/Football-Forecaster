@@ -382,3 +382,73 @@ def test_a_failed_live_call_does_not_count_as_every_match_ending(session, monkey
     live_scores.fetch_all_live_matches(session, {})
     assert asked_fresh == []
     assert live_scores._previously_live == {("NL", "A", "B")}  # still remembered for the next good answer
+
+
+# --- ESPN fills in what football-data.org has not caught up with -----------------------------------
+
+BL = League(code="BUNDESLIGA", name="Bundesliga", api_competition_id=2002, seasons=["2627"], espn_league_slug="ger.1")
+SCHALKE_KICKOFF = dt.datetime(2026, 12, 6, 14, 30)
+
+
+def _bundesliga_fixture(session, kickoff=SCHALKE_KICKOFF):
+    from soccer_predictor.storage.models import Fixture, Team
+
+    home, away = Team(canonical_name="Schalke 04", league_code="BUNDESLIGA"), Team(canonical_name="Dortmund", league_code="BUNDESLIGA")
+    session.add_all([home, away])
+    session.flush()
+    session.add(Fixture(league_code="BUNDESLIGA", date=kickoff.date(), home_team_id=home.id, away_team_id=away.id,
+                        status="TIMED", fetched_at=kickoff, kickoff_utc=kickoff))
+    session.flush()
+
+
+def _backfill(session, monkeypatch, espn_matches, now, known=frozenset()):
+    monkeypatch.setattr(live_scores.espn_client, "fetch_day_matches", lambda slug, day, cache_ttl_seconds=None: espn_matches)
+    return live_scores.fetch_espn_backfill(session, {"BUNDESLIGA": BL}, now, set(known))
+
+
+def test_a_match_football_data_still_calls_not_started_shows_when_espn_says_it_is_on(session, monkeypatch):
+    _bundesliga_fixture(session)
+    on = _espn_match(state="in", completed=False, home="Schalke 04", away="Borussia Dortmund", scores=(0, 1),
+                     kickoff=SCHALKE_KICKOFF, clock="21'")
+    [m] = _backfill(session, monkeypatch, [on], SCHALKE_KICKOFF + dt.timedelta(minutes=21))
+    # Our own names, not ESPN's, so it is the same match football-data.org will report later.
+    assert (m.league_code, m.home_name, m.away_name, m.home_score, m.away_score) == ("BUNDESLIGA", "Schalke 04", "Dortmund", 0, 1)
+    assert (m.clock_label, m.finished) == ("21'", False)
+
+
+def test_it_also_shows_a_finished_match_football_data_has_not_marked_finished(session, monkeypatch):
+    _bundesliga_fixture(session)
+    done = _espn_match(state="post", completed=True, home="Schalke 04", away="Borussia Dortmund", scores=(1, 3), kickoff=SCHALKE_KICKOFF)
+    [m] = _backfill(session, monkeypatch, [done], SCHALKE_KICKOFF + dt.timedelta(hours=2))
+    assert (m.clock_label, m.finished, m.home_score, m.away_score) == ("FT", True, 1, 3)
+
+
+def test_nothing_is_added_before_kickoff_for_a_match_already_reported_or_one_espn_has_not_started(session, monkeypatch):
+    _bundesliga_fixture(session)
+    on = _espn_match(state="in", completed=False, home="Schalke 04", away="Borussia Dortmund", scores=(0, 0), kickoff=SCHALKE_KICKOFF)
+    assert _backfill(session, monkeypatch, [on], SCHALKE_KICKOFF - dt.timedelta(minutes=5)) == []  # not kicked off by the clock
+    now = SCHALKE_KICKOFF + dt.timedelta(minutes=20)
+    assert _backfill(session, monkeypatch, [on], now, known={("BUNDESLIGA", "Schalke 04", "Dortmund")}) == []  # already shown
+    not_started = _espn_match(state="pre", completed=False, home="Schalke 04", away="Borussia Dortmund", scores=None, kickoff=SCHALKE_KICKOFF)
+    assert _backfill(session, monkeypatch, [not_started], now) == []  # delayed: ESPN agrees it has not started
+    other = _espn_match(state="in", completed=False, home="Freiburg", away="Mainz", scores=(0, 0), kickoff=SCHALKE_KICKOFF)
+    assert _backfill(session, monkeypatch, [other], now) == []  # a different match
+
+
+def test_the_banner_includes_the_espn_backfill(session, monkeypatch):
+    _bundesliga_fixture(session)
+    now = SCHALKE_KICKOFF + dt.timedelta(minutes=21)
+    monkeypatch.setattr(live_scores, "_football_data_live_payload", lambda: {"matches": []})
+    monkeypatch.setattr(live_scores, "_football_data_finished_payload", lambda *a, **k: {"matches": []})
+    monkeypatch.setattr(live_scores, "load_leagues", lambda: {"BUNDESLIGA": BL})
+    monkeypatch.setattr(live_scores.espn_client, "fetch_day_matches", lambda slug, day, cache_ttl_seconds=None: [
+        _espn_match(state="in", completed=False, home="Schalke 04", away="Borussia Dortmund", scores=(0, 1), kickoff=SCHALKE_KICKOFF, clock="21'")])
+
+    class _Now(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.replace(tzinfo=tz)
+
+    monkeypatch.setattr(live_scores.dt, "datetime", _Now)
+    results = live_scores.fetch_all_live_matches(session, {"BUNDESLIGA": BL})
+    assert [(m.home_name, m.away_name, m.clock_label) for m in results] == [("Schalke 04", "Dortmund", "21'")]
