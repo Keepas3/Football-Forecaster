@@ -14,14 +14,17 @@ from soccer_predictor.config import League
 from soccer_predictor.ingest import lineups
 from soccer_predictor.model.dixon_coles import DixonColesParams
 from soccer_predictor.model.lineup_adjustment import ExpectedPlayer
+from soccer_predictor.model.market_blend import MarketOdds, blend_outcomes
 from soccer_predictor.prediction import service, tracking
 from soccer_predictor.prediction.tracking import (
     EARLY_BASIS,
     EARLY_FALLBACK_MINUTES,
     LINEUP_BASIS,
     LINEUP_WINDOW_MINUTES,
+    compare_blend,
     has_real_kickoff,
     lock_due_predictions,
+    stored_blend,
 )
 from soccer_predictor.storage.models import Base, PredictionRecord
 from soccer_predictor.storage.repository import (
@@ -48,6 +51,7 @@ OPPONENT_XI = [f"Villa Player {i}" for i in range(11)]  # a club with no stats
 @pytest.fixture
 def session(monkeypatch):
     monkeypatch.setattr(service, "resolve_current_attack_strength", lambda *a, **k: None)
+    monkeypatch.setattr(tracking, "_market_odds", lambda *a, **k: None)  # no live odds in tests
     monkeypatch.setattr(service, "expected_squad", lambda name, league: [SAKA, *SQUAD] if name == "Arsenal" else [])
     engine = create_engine("sqlite:///:memory:", future=True)
     Base.metadata.create_all(engine)
@@ -358,3 +362,50 @@ def test_the_stored_espn_event_id_is_used_to_fetch_the_lineup(session, teams, mo
     row = type("R", (), {"date": NOW.date(), "home_team_id": a, "away_team_id": b})()
     assert tracking._named_xi(session, LEAGUE, row, "Arsenal", "Aston Villa") is xi
     assert seen["stored"] == "777"
+
+
+# --- bookmaker odds in the lock (model/market_blend.py) ---
+
+
+def _lock_with_odds(session, teams, odds):
+    return lock_due_predictions(
+        session,
+        LEAGUE,
+        _params(*teams),
+        now=NOW,
+        named_xi=_announces(_xi(SAKA_STARTS)),
+        market_odds=lambda *a: odds,
+    )
+
+
+def test_a_lock_with_odds_saves_the_mix_and_both_halves(session, teams):
+    _fixture(session, teams, NOW + dt.timedelta(minutes=70))
+    odds = MarketOdds("Book", 0.1, 0.2, 0.7)
+    assert _lock_with_odds(session, teams, odds) == 1
+
+    [record] = all_prediction_records(session)
+    blend = stored_blend(record)
+    assert blend.provider == "Book" and blend.weight == 0.5 and blend.market == (0.1, 0.2, 0.7)
+    assert (record.p_home, record.p_draw, record.p_away) == pytest.approx(blend_outcomes(blend.model, blend.market))
+    assert record.p_home < blend.model[0] and record.p_away > blend.model[2]
+    assert blend.model_score[0] > blend.model_score[1]  # Arsenal by the ratings alone
+
+
+def test_a_lock_without_odds_is_the_models_own(session, teams):
+    _fixture(session, teams, NOW + dt.timedelta(minutes=70))
+    assert _lock_with_odds(session, teams, None) == 1
+    [record] = all_prediction_records(session)
+    assert record.blend_json is None and stored_blend(record) is None
+
+
+def test_the_comparison_grades_all_three_on_the_same_matches(session, teams):
+    kickoff = NOW + dt.timedelta(minutes=70)
+    _fixture(session, teams, kickoff)
+    _lock_with_odds(session, teams, MarketOdds("Book", 0.1, 0.2, 0.7))
+    assert compare_blend(session)["locked"].pending == 1
+
+    upsert_match(session, "EPL", "2627", kickoff.date(), *teams, 0, 1, source="test")
+    session.commit()
+    results = compare_blend(session)
+    assert results["odds"].hit_rate == 1.0 and results["model"].hit_rate == 0.0
+    assert results["odds"].mean_rps < results["locked"].mean_rps < results["model"].mean_rps

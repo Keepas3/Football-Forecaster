@@ -16,7 +16,7 @@ import streamlit as st
 
 from soccer_predictor.config import load_site_info
 
-LAST_UPDATED = "2 November 2026"
+LAST_UPDATED = "22 December 2026"
 
 SUMMARY = """
 - This is an independent, unofficial football forecasting site. Its forecasts are estimates
@@ -35,7 +35,8 @@ crests and flags belong to their owners and are shown only to identify the teams
 
 FORECASTS = """
 The scores, win/draw/loss and over/under percentages, ratings and the Track Record come from a
-statistical model that learns from past results. They are estimates and will often be wrong, and
+statistical model that learns from past results; a locked forecast also mixes in bookmaker odds
+(see below). They are estimates and will often be wrong, and
 how well they did before says nothing certain about what comes next. They are for entertainment
 and information only: not betting, gambling, financial or any other advice, and not an offer or
 encouragement to bet. Please don't rely on them to place bets; if you gamble, do so within the
@@ -48,6 +49,8 @@ law where you live and only with money you can afford to lose.
 - **Locked** forecasts are saved when the starting lineups are announced (about an hour before
   kickoff), or just before kickoff if no lineup is published. Only a locked forecast is graded,
   after the match, and the Track Record counts those.
+- Where ESPN lists bookmaker odds for a match, its locked forecast is half the model and half what
+  the odds imply. Early forecasts are the model's alone.
 - **Right outcome** means the model's most likely result (win, draw or loss) happened.
 """
 
@@ -115,7 +118,7 @@ By using the site you agree to these terms; if you don't, please don't use it.
 SOURCES = """
 - **football-data.org**: fixtures, results, squads, top scorers and club crests.
 - **football-data.co.uk**: historical results of the domestic leagues.
-- **ESPN**: lineups and match details; fixtures and results for competitions football-data.org does
+- **ESPN**: lineups, match details and the bookmaker odds mixed into locked forecasts; fixtures and results for competitions football-data.org does
   not cover (such as MLS); and some club crests.
 - **Understat**: player statistics for the Premier League, La Liga, Bundesliga, Serie A and Ligue 1.
 - **American Soccer Analysis**: MLS player statistics (salaries: MLS Players Association).

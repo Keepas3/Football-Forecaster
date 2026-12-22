@@ -291,6 +291,23 @@ add it to the app's secrets. Google may use free-tier prompts to improve its
 products, and the tab tells visitors so. `scripts/manual_test_whatif.py`
 checks the real API by hand.
 
+## Bookmaker odds in locked forecasts
+
+Where ESPN lists a bookmaker's odds for a match, the locked forecast (and so
+the Track Record) is half this model and half what the odds imply, with the
+bookmaker's margin removed; the predicted score is re-picked to match. Early
+forecasts, and matches with no odds listed, are the model's alone. On two
+held-out seasons of the five big leagues (3,482 matches, market-average odds)
+the model scored a ranked probability score of 0.2024, the mix 0.1984 and the
+odds alone 0.1963 (lower is better). Each locked record keeps the model's and
+the bookmaker's own figures, so the three can be compared on live matches:
+
+```powershell
+uv run python scripts/compare_blend.py
+```
+
+The weight is `MARKET_WEIGHT` in `src/soccer_predictor/model/market_blend.py`.
+
 ## Locking forecasts when lineups are announced
 
 A match's final forecast is locked in when its starting lineups are published,

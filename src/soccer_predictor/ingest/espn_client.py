@@ -49,6 +49,7 @@ from rapidfuzz import fuzz
 from soccer_predictor.config import DATA_DIR
 from soccer_predictor.ingest import http_session
 from soccer_predictor.ingest.memo import ttl_memo
+from soccer_predictor.model.market_blend import MarketOdds, market_from_moneylines
 
 BASE_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer"
 # The standings endpoint lives under a different path (/apis/v2, not
@@ -540,6 +541,7 @@ class MatchDetail:
     attendance: int | None
     events: list[MatchEvent] = field(default_factory=list)
     match_date: dt.date | None = None  # UTC kickoff date
+    odds: MarketOdds | None = None  # a bookmaker's price, in this detail's home/away order
 
     @property
     def has_lineups(self) -> bool:
@@ -649,6 +651,21 @@ def _event_kind(event: dict) -> str | None:
     return kind
 
 
+def _parse_market_odds(data: dict) -> MarketOdds | None:
+    """The match-result price in ESPN's summary ("pickcenter", else "odds"): the
+    first bookmaker listed with a usable home, draw and away moneyline."""
+    for entry in data.get("pickcenter") or data.get("odds") or []:
+        if not isinstance(entry, dict):
+            continue
+        market = market_from_moneylines(
+            (entry.get("provider") or {}).get("name") or "bookmaker",
+            *((entry.get(key) or {}).get("moneyLine") for key in ("homeTeamOdds", "drawOdds", "awayTeamOdds")),
+        )
+        if market is not None:
+            return market
+    return None
+
+
 def _parse_match_events(key_events: list[dict] | None) -> list[MatchEvent]:
     events = []
     for event in key_events or []:
@@ -736,6 +753,7 @@ def parse_match_detail(event_id: str, data: dict) -> MatchDetail | None:
         attendance=_to_int(game_info.get("attendance")) or None,
         events=_parse_match_events(data.get("keyEvents")),
         match_date=_utc_date(competition.get("date")),
+        odds=_parse_market_odds(data),
     )
 
 

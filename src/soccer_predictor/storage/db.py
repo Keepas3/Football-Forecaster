@@ -127,6 +127,18 @@ def ensure_prediction_basis_columns(engine=None) -> list[str]:
     return added
 
 
+def ensure_prediction_blend_column(engine=None) -> bool:
+    """Adds prediction_records.blend_json to a database created before it existed,
+    returning whether it was added -- automatic in init_db() for the same reason
+    as ensure_group_name_columns."""
+    engine = engine or get_engine()
+    if "blend_json" in {col["name"] for col in inspect(engine).get_columns("prediction_records")}:
+        return False
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE prediction_records ADD COLUMN blend_json TEXT"))
+    return True
+
+
 def ensure_injury_role_column(engine=None) -> bool:
     """Adds injuries.role to a database created before it existed, returning whether it was
     added -- automatic in init_db() for the same reason as ensure_group_name_columns. Rows already
@@ -145,6 +157,7 @@ def init_db() -> None:
     ensure_espn_event_id_columns()
     ensure_prediction_probability_columns()
     ensure_prediction_basis_columns()
+    ensure_prediction_blend_column()
     ensure_injury_role_column()
 
 

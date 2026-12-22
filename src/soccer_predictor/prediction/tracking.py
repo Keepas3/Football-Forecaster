@@ -24,12 +24,15 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
 from soccer_predictor.config import League
 from soccer_predictor.ingest import lineups
 from soccer_predictor.model.dixon_coles import DixonColesParams
+from soccer_predictor.model.market_blend import MARKET_WEIGHT, blend_outcomes, blended_scoreline
+from soccer_predictor.model.scoreline_matrix import build_matrix
 from soccer_predictor.prediction.service import predict_fixture
 from soccer_predictor.storage.repository import (
     all_prediction_records,
@@ -98,6 +101,50 @@ def _named_xi(session: Session, league: League, fixture, home_name: str, away_na
         return None
 
 
+def _market_odds(session: Session, league: League, fixture, home_name: str, away_name: str):
+    """The bookmaker's price for `fixture` right now, or None. Never raises: without
+    one the forecast is locked as the model's own."""
+    try:
+        stored = espn_event_id_for_match(
+            session, league.code, fixture.date, fixture.home_team_id, fixture.away_team_id
+        )
+        event_id = lineups.find_event(league, fixture.date, home_name, away_name, stored)
+        return lineups.fetch_market_odds(league, event_id, home_name, away_name) if event_id else None
+    except Exception:  # noqa: BLE001 -- the odds are a bonus; the model's forecast stands without them
+        logger.exception("Could not read the odds for %s v %s", home_name, away_name)
+        return None
+
+
+@dataclass
+class LockedBlend:
+    """How a locked forecast mixed the model with the bookmaker's odds: what each
+    said on its own, so they can be shown and compared later."""
+
+    provider: str
+    weight: float
+    model: tuple[float, float, float]
+    market: tuple[float, float, float]
+    model_score: tuple[int, int]
+
+
+def stored_blend(record) -> LockedBlend | None:
+    """The mix saved with a locked record, or None for a model-only lock (or an
+    unreadable one)."""
+    if record is None or not record.blend_json:
+        return None
+    try:
+        saved = json.loads(record.blend_json)
+        return LockedBlend(
+            saved["provider"],
+            float(saved["weight"]),
+            tuple(saved["model"]),
+            tuple(saved["market"]),
+            tuple(saved["model_score"]),
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def lineup_json(xi: lineups.ConfirmedXi, breakdown) -> str:
     """What is saved with a lineup lock: both XIs and who was missing from each
     side's usual XI, so the lock can be shown and audited later."""
@@ -133,6 +180,7 @@ def lock_due_predictions(
     params: DixonColesParams,
     now: dt.datetime | None = None,
     named_xi: Callable | None = None,
+    market_odds: Callable | None = None,
 ) -> int:
     """Locks in the final forecast of every match in `league` that kicks off within
     LINEUP_WINDOW_MINUTES and has none yet. Returns how many locks were made.
@@ -153,11 +201,17 @@ def lock_due_predictions(
     Analysis, see model/current_form_adjustment.py), disk-cached 24h, and degrades
     to no adjustment (never raises) if that fails.
 
-    `now` and `named_xi` (called with the session, league, fixture row, home and
-    away name) exist for tests; the defaults are the real clock and ESPN.
+    Where ESPN lists a bookmaker's odds, what is locked is an equal mix of them and
+    the model's forecast (model/market_blend.py), with each side's own figures kept
+    in the record's blend_json; elsewhere it is the model's alone.
+
+    `now`, `named_xi` and `market_odds` (both called with the session, league,
+    fixture row, home and away name) exist for tests; the defaults are the real
+    clock and ESPN.
     """
     now = now or dt.datetime.now(dt.UTC).replace(tzinfo=None)
     named_xi = named_xi or _named_xi
+    market_odds = market_odds or _market_odds
     window_end = now + dt.timedelta(minutes=LINEUP_WINDOW_MINUTES)
     team_names = teams_for_league(session, league.code)
     upcoming = fixtures_for_league(session, league.code, now.date(), window_end.date())
@@ -200,6 +254,22 @@ def lock_due_predictions(
             # as an early forecast after all.
             continue
         predicted_home_goals, predicted_away_goals, _ = prediction.top_scorelines[0]
+        outcomes = (prediction.home_win, prediction.draw, prediction.away_win)
+        blend_json = None
+        odds = market_odds(session, league, row, home_name, away_name)
+        if odds is not None:
+            blend_json = json.dumps(
+                {
+                    "provider": odds.provider,
+                    "weight": MARKET_WEIGHT,
+                    "model": outcomes,
+                    "market": odds.outcomes,
+                    "model_score": [predicted_home_goals, predicted_away_goals],
+                }
+            )
+            outcomes = blend_outcomes(outcomes, odds.outcomes)
+            matrix = build_matrix(breakdown.lambda_home, breakdown.lambda_away, breakdown.rho)
+            predicted_home_goals, predicted_away_goals = blended_scoreline(matrix, outcomes)
         if insert_prediction_record(
             session,
             league.code,
@@ -208,9 +278,10 @@ def lock_due_predictions(
             row.away_team_id,
             predicted_home_goals,
             predicted_away_goals,
-            p_home=prediction.home_win,
-            p_draw=prediction.draw,
-            p_away=prediction.away_win,
+            p_home=outcomes[0],
+            p_draw=outcomes[1],
+            p_away=outcomes[2],
+            blend_json=blend_json,
             basis=LINEUP_BASIS if rated else EARLY_BASIS,
             lineup_json=lineup_json(xi, breakdown) if rated else None,
             replace_older_rule=True,
@@ -383,24 +454,12 @@ def _log_loss(probs: tuple[float, float, float], actual: int) -> float:
     return -math.log(max(p, 1e-9))
 
 
-def compute_prediction_accuracy(session: Session) -> PredictionAccuracy:
-    """Reconciles every locked-in PredictionRecord against the matches
-    table, grouped by league (matches_for_league is per-league, so this
-    loops the leagues actually represented in the snapshot data rather than
-    requiring a new "all matches, every league" query).
-
-    A graded record is "exact" if the scoreline matched, else "correct
-    outcome" if the result the model thought most likely (most_likely_outcome)
-    happened, else "wrong". Records with saved probabilities are also scored
-    with RPS and log loss against the no-skill guess.
-    """
-    records = all_prediction_records(session)
-    accuracy = PredictionAccuracy()
-    if not records:
-        return accuracy
-
+def _records_with_results(session: Session):
+    """(record, (home goals, away goals) or None while unplayed) for every locked
+    record, grouped by league (matches_for_league is per-league, so this loops the
+    leagues actually represented in the snapshot data)."""
     records_by_league: dict[str, list] = {}
-    for record in records:
+    for record in all_prediction_records(session):
         records_by_league.setdefault(record.league_code, []).append(record)
 
     for league_code, league_records in records_by_league.items():
@@ -410,8 +469,42 @@ def compute_prediction_accuracy(session: Session) -> PredictionAccuracy:
             for row in matches_df.itertuples(index=False)
         }
         for record in league_records:
-            actual = actual_by_key.get((record.date, record.home_team_id, record.away_team_id))
-            group = accuracy.groups.setdefault(lock_group(record), PredictionAccuracy())
-            accuracy.record_result(record, actual)
-            group.record_result(record, actual)
+            yield record, actual_by_key.get((record.date, record.home_team_id, record.away_team_id))
+
+
+def compute_prediction_accuracy(session: Session) -> PredictionAccuracy:
+    """Reconciles every locked-in PredictionRecord against the matches table.
+
+    A graded record is "exact" if the scoreline matched, else "correct
+    outcome" if the result the model thought most likely (most_likely_outcome)
+    happened, else "wrong". Records with saved probabilities are also scored
+    with RPS and log loss against the no-skill guess.
+    """
+    accuracy = PredictionAccuracy()
+    for record, actual in _records_with_results(session):
+        group = accuracy.groups.setdefault(lock_group(record), PredictionAccuracy())
+        accuracy.record_result(record, actual)
+        group.record_result(record, actual)
     return accuracy
+
+
+def compare_blend(session: Session) -> dict[str, PredictionAccuracy]:
+    """How the model alone, the bookmaker's odds alone and the locked mix of the
+    two have done, over the same matches: those locked with odds. Scorelines are
+    left out, so each `hit_rate` here is the share of right results (not the Track
+    Record's figure, which also counts an exact score)."""
+    results = {name: PredictionAccuracy() for name in ("model", "odds", "locked")}
+    for record, actual in _records_with_results(session):
+        blend = stored_blend(record)
+        if blend is None:
+            continue
+        for name, probs in (
+            ("model", blend.model),
+            ("odds", blend.market),
+            ("locked", (record.p_home, record.p_draw, record.p_away)),
+        ):
+            forecast = SimpleNamespace(
+                predicted_home_goals=-1, predicted_away_goals=-1, p_home=probs[0], p_draw=probs[1], p_away=probs[2]
+            )
+            results[name].record_result(forecast, actual)
+    return results

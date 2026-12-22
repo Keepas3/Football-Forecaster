@@ -334,6 +334,7 @@ def insert_prediction_record(
     basis: str | None = None,
     lineup_json: str | None = None,
     replace_older_rule: bool = False,
+    blend_json: str | None = None,
 ) -> bool:
     """Locks in a prediction -- unlike upsert_match/upsert_fixture, an
     existing row means skip, never update. That's the whole point of a
@@ -366,6 +367,7 @@ def insert_prediction_record(
             p_away=p_away,
             basis=basis,
             lineup_json=lineup_json,
+            blend_json=blend_json,
         )
     )
     return True

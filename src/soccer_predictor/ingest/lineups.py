@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from soccer_predictor.config import League
 from soccer_predictor.ingest import asa_client, espn_client, injuries, player_importance, understat_client
 from soccer_predictor.model.lineup_adjustment import ExpectedPlayer
+from soccer_predictor.model.market_blend import MarketOdds
 from soccer_predictor.model.player_importance import (
     MIN_IMPORTANCE_WEIGHT,
     compute_attack_importance,
@@ -54,6 +55,13 @@ def _starters(info: espn_client.TeamMatchInfo) -> list[str]:
     return [p.name for p in starters]
 
 
+def _sides_swapped(detail: espn_client.MatchDetail, home_name: str, away_name: str) -> bool:
+    """Whether ESPN lists our away team as its home side."""
+    straight = espn_client._name_score(home_name, detail.home.name) + espn_client._name_score(away_name, detail.away.name)
+    swapped = espn_client._name_score(home_name, detail.away.name) + espn_client._name_score(away_name, detail.home.name)
+    return swapped > straight
+
+
 def confirmed_xi(detail: espn_client.MatchDetail | None, home_name: str, away_name: str) -> ConfirmedXi | None:
     """The XI of each of OUR home and away teams, or None unless ESPN lists
     exactly eleven starters for both sides (a half-published sheet is not a lineup).
@@ -64,9 +72,7 @@ def confirmed_xi(detail: espn_client.MatchDetail | None, home_name: str, away_na
     side_a, side_b = _starters(detail.home), _starters(detail.away)
     if len(side_a) != STARTERS_PER_SIDE or len(side_b) != STARTERS_PER_SIDE:
         return None
-    straight = espn_client._name_score(home_name, detail.home.name) + espn_client._name_score(away_name, detail.away.name)
-    swapped = espn_client._name_score(home_name, detail.away.name) + espn_client._name_score(away_name, detail.home.name)
-    if swapped > straight:
+    if _sides_swapped(detail, home_name, away_name):
         return ConfirmedXi(
             detail.event_id, side_b, side_a, detail.away.formation, detail.home.formation,
             (detail.away.name, detail.home.name),
@@ -99,6 +105,19 @@ def fetch_confirmed_xi(league: League, event_id: str, home_name: str, away_name:
         return None
     detail = espn_client.fetch_match_detail(league.espn_league_slug, event_id, state="pre", cache_ttl_seconds=0)
     return confirmed_xi(detail, home_name, away_name)
+
+
+def fetch_market_odds(league: League, event_id: str, home_name: str, away_name: str) -> MarketOdds | None:
+    """The bookmaker's price ESPN lists for this match, for OUR home and away
+    teams, or None. Only a match ESPN still has as not started counts: a price from
+    a match under way reflects its score, which a forecast must not."""
+    if not league.espn_league_slug:
+        return None
+    # A minute's cache: the lineup lookup has usually just saved this same page.
+    detail = espn_client.fetch_match_detail(league.espn_league_slug, event_id, state="pre", cache_ttl_seconds=60)
+    if detail is None or detail.state != "pre" or detail.odds is None:
+        return None
+    return detail.odds.swapped() if _sides_swapped(detail, home_name, away_name) else detail.odds
 
 
 def _bucket(position: str | None, defense_positions: set[str]) -> tuple[str, bool]:

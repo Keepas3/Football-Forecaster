@@ -1145,7 +1145,8 @@ def injury_source_note(league_code: str) -> str | None:
 
 PREDICTION_STATUS_NOTE = (
     "Early: made before the lineups are out, so it can still change. "
-    "Locked: the final forecast, saved when the lineups are announced; the Track Record grades it."
+    "Locked: the final forecast, saved when the lineups are announced; the Track Record grades it. "
+    "Locked forecasts mix in bookmaker odds."
 )
 STATUS_COLUMN = "Prediction"
 LOCKED_LABEL = "🔒 Locked in"  # saved by the older rule, 48 hours before kickoff

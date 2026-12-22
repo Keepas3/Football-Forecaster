@@ -245,3 +245,7 @@ class PredictionRecord(Base):
     # JSON of the XI and formations the forecast used (basis "lineup"), so the
     # workings can be shown again after the match page no longer has them.
     lineup_json: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # Where bookmaker odds were mixed into the locked forecast (p_*, predicted_*):
+    # JSON of the provider, the weight, and what the model and the odds each said.
+    # None for a forecast that is the model's alone.
+    blend_json: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
